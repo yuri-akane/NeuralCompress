@@ -3,22 +3,22 @@ Neural Audio Codecs package.
 Provides registry and lazy factory function for supported audio codecs.
 """
 
-from typing import Any, Dict, List
+from typing import Any
 
 # Registry mapping: codec identifier -> (module_path, class_name)
-CODEC_REGISTRY: Dict[str, str] = {
+CODEC_REGISTRY: dict[str, str] = {
     "encodec": "neural_codecs.encodec.EncodecCompressor",
     "dac": "neural_codecs.dac.DACCompressor",
     "snac": "neural_codecs.snac.SNACCompressor",
 }
 
 
-def get_available_codecs() -> List[str]:
+def get_available_codecs() -> list[str]:
     """Returns list of all registered codec names."""
     return list(CODEC_REGISTRY.keys())
 
 
-def normalize_codecs(codecs_input: Any) -> List[str]:
+def normalize_codecs(codecs_input: Any) -> list[str]:
     """
     Normalize codec names from user inputs:
     - comma-separated string: 'snac,dac' or 'snac, dac'

@@ -5,7 +5,7 @@ and overridden by CLI options (highest priority).
 """
 
 from dataclasses import dataclass, field
-from typing import Any, Dict, List, Optional
+from typing import Any
 import constants
 
 
@@ -18,7 +18,7 @@ class GeneralConfig:
     reconstruct: bool = constants.reconstruct
     save_nc: bool = constants.save_nc
     force_mono: bool = constants.force_mono
-    enabled_codecs: List[str] = field(default_factory=lambda: list(constants.enabled_codecs))
+    enabled_codecs: list[str] = field(default_factory=lambda: list(constants.enabled_codecs))
     chunk_sec: float = constants.chunk_sec
     chunk_frames: int = constants.chunk_frames
     overlap_frames: int = constants.overlap_frames
@@ -31,19 +31,39 @@ class ContainerConfig:
 
 
 @dataclass
+class FilterConfig:
+    enable_noise_gate: bool = constants.enable_noise_gate
+    noise_gate_threshold_db: float = constants.noise_gate_threshold_db
+    noise_gate_min_duration_ms: float = constants.noise_gate_min_duration_ms
+    noise_gate_fade_ms: float = constants.noise_gate_fade_ms
+
+
+@dataclass
+class OggPassthroughConfig:
+    mode: str = constants.ogg_passthrough_mode          # "largest" | "smallest" | "none"
+    percent: float = constants.ogg_passthrough_percent  # 0.0〜100.0
+    sec: float = constants.ogg_passthrough_sec          # この秒数より長いものはOGGパススルー
+    quality: float = constants.ogg_passthrough_quality  # 0.0〜1.0
+    tail_neural_sec: float = getattr(constants, "ogg_passthrough_tail_neural_sec", 20.0)
+    crossfade_ms: float = getattr(constants, "ogg_passthrough_crossfade_ms", 50.0)
+
+
+@dataclass
 class AppConfig:
     general: GeneralConfig = field(default_factory=GeneralConfig)
     container: ContainerConfig = field(default_factory=ContainerConfig)
-    codecs: Dict[str, Dict[str, Any]] = field(default_factory=lambda: {
+    filters: FilterConfig = field(default_factory=FilterConfig)
+    ogg_passthrough: OggPassthroughConfig = field(default_factory=OggPassthroughConfig)
+    codecs: dict[str, dict[str, Any]] = field(default_factory=lambda: {
         k: dict(v) for k, v in getattr(constants, "codec_params", {}).items()
     })
 
-    def get_codec_params(self, codec_name: str) -> Dict[str, Any]:
+    def get_codec_params(self, codec_name: str) -> dict[str, Any]:
         """Returns codec-specific parameters dict."""
         return self.codecs.get(codec_name.lower(), {})
 
 
-def resolve_codec_params(codec_name: str, args: Any = None) -> Dict[str, Any]:
+def resolve_codec_params(codec_name: str, args: Any = None) -> dict[str, Any]:
     """
     Resolve codec-specific parameters:
     1. CLI options (highest priority)

@@ -4,7 +4,6 @@ Supports 24kHz, 32kHz, and 44kHz models by Hubert Siuzdak.
 """
 
 import math
-from typing import List, Optional
 import torch
 from .base import BaseCodecCompressor
 
@@ -42,7 +41,7 @@ class SNACCompressor(BaseCodecCompressor):
         # e.g., 24kHz: [4, 2, 1] -> rates: [1, 2, 4] (sum=7 tokens/frame)
         # e.g., 32kHz/44kHz: [8, 4, 2, 1] -> rates: [1, 2, 4, 8] (sum=15 tokens/frame)
         base_stride = self.model.vq_strides[0]
-        self.rates: List[int] = [base_stride // s for s in self.model.vq_strides]
+        self.rates: list[int] = [base_stride // s for s in self.model.vq_strides]
         self.total_tokens_per_frame: int = sum(self.rates)
 
         # Compute padding alignment unit: hop_length * lcm(vq_strides[0], attn_window_size or 1)
@@ -65,7 +64,7 @@ class SNACCompressor(BaseCodecCompressor):
           - 24kHz (3 levels): 7 tokens/frame (rates 1, 2, 4)
           - 32kHz / 44kHz (4 levels): 15 tokens/frame (rates 1, 2, 4, 8)
         """
-        codes: List[torch.Tensor] = self.model.encode(chunk_wav)
+        codes: list[torch.Tensor] = self.model.encode(chunk_wav)
         T = codes[0].shape[-1]
 
         level_tensors = []

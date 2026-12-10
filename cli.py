@@ -4,8 +4,8 @@ Handles command-line arguments for encode, decode, and bench subcommands.
 """
 
 import argparse
+from collections.abc import Callable, Sequence
 import sys
-from typing import Callable, Dict, Optional, Sequence
 
 from config import AppConfig, load_config
 from neural_codecs import get_available_codecs
@@ -115,8 +115,8 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def run_cli(
-    handlers: Dict[str, Callable[[argparse.Namespace, AppConfig], None]],
-    argv: Optional[Sequence[str]] = None,
+    handlers: dict[str, Callable[[argparse.Namespace, AppConfig], None]],
+    argv: Sequence[str] | None = None,
 ) -> None:
     """Parse CLI arguments, load config, and dispatch to appropriate subcommand handler."""
     parser = build_parser()

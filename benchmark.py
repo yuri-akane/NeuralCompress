@@ -9,29 +9,37 @@ import csv
 from pathlib import Path
 import sys
 import time
-from typing import List, Optional
 
 from neural_codecs import CODEC_REGISTRY, create_codec, get_available_codecs, normalize_codecs
 from config import AppConfig, load_config
-from audio_decoder import collect_audio_files, collect_text_files, load_audio_file
-from container import create_nc_payload
+from audio_decoder import collect_audio_files, collect_text_files, load_audio_file, save_audio_file
+from container import create_nc_payload, STORAGE_NEURAL, STORAGE_OGG_HYBRID, STORAGE_OGG_PASSTHROUGH
+from encode_filters import decode_with_filters, encode_with_filters
+from ogg_passthrough import (
+    select_passthrough_files,
+    encode_ogg_with_filters,
+    decode_ogg_with_filters,
+    prepare_hybrid_passthrough_plan,
+    encode_hybrid_with_plan,
+    decode_ogg_hybrid,
+)
 
 
 def run_benchmark(
-    config: Optional[AppConfig] = None,
-    input_dir_override: Optional[str] = None,
-    output_csv_override: Optional[str] = None,
-    codecs_override: Optional[List[str]] = None,
-    reconstruct_override: Optional[bool] = None,
-    save_nc_override: Optional[bool] = None,
-    force_mono_override: Optional[bool] = None,
-    encodec_bw_override: Optional[float] = None,
-    dac_nq_override: Optional[int] = None,
-    snac_model_override: Optional[str] = None,
+    config: AppConfig | None = None,
+    input_dir_override: str | None = None,
+    output_csv_override: str | None = None,
+    codecs_override: list[str] | None = None,
+    reconstruct_override: bool | None = None,
+    save_nc_override: bool | None = None,
+    force_mono_override: bool | None = None,
+    encodec_bw_override: float | None = None,
+    dac_nq_override: int | None = None,
+    snac_model_override: str | None = None,
 ):
     try:
         import torch
-        from metrics import calculate_compression_metrics
+        from metrics import calculate_compression_metrics, calculate_reconstruction_metrics
     except ImportError as e:
         print(f"Error: Missing required library ({e}). Please install requirements: pip install torch torchaudio soundfile")
         sys.exit(1)
@@ -100,6 +108,8 @@ def run_benchmark(
     )
     compress_status = f"LZMA preset {config.container.lzma_preset}" if config.container.compress_nc else "Raw (Uncompressed)"
     print(f"Container Compression: .nc ({compress_status})")
+    pt_cfg = config.ogg_passthrough
+    print(f"OGG Passthrough: mode={pt_cfg.mode}, percent={pt_cfg.percent}%, max_sec={pt_cfg.sec}s, quality={pt_cfg.quality}, tail_neural_sec={pt_cfg.tail_neural_sec}s, crossfade_ms={pt_cfg.crossfade_ms}ms")
     print(f"Audio Channels Mode: {'Forced Mono' if force_mono else 'Stereo / Passthrough (Dual-Mono per-channel encode)'}")
     print(f"Compressed Binary (.nc) Output: {'Enabled' if save_nc else 'Disabled'}")
     print(f"Reconstructed Audio Output: {'Enabled' if reconstruct else 'Disabled'}\n")
@@ -129,9 +139,18 @@ def run_benchmark(
         print("No valid codecs selected. Exiting.")
         return
 
-    print("\n" + "=" * 90)
-    print(f"{'Filename':<22} | {'Codec':<14} | {'Orig Size':<10} | {'NC Size':<10} | {'Ratio':<7} | {'Bitrate':<9}")
-    print("=" * 90)
+    passthrough_paths, neural_paths = select_passthrough_files(
+        audio_files, pt_cfg.mode, pt_cfg.percent, max_sec=pt_cfg.sec
+    )
+    if pt_cfg.mode != "none" and passthrough_paths:
+        print(f"Selected {len(passthrough_paths)} file(s) for OGG passthrough, {len(neural_paths)} file(s) for neural codecs.")
+
+    print("\n" + "=" * 114)
+    print(
+        f"{'Filename':<22} | {'Codec':<14} | {'Orig Size':<10} | {'NC Size':<10} | "
+        f"{'Ratio':<7} | {'Bitrate':<9} | {'MeanDiff':<9} | {'SNR':<8}"
+    )
+    print("=" * 114)
 
     summary_records = []
     codec_encoded_files = {comp.name: [] for comp in compressors}
@@ -143,22 +162,284 @@ def run_benchmark(
         except Exception as e:
             print(f"Warning: Skipping '{audio_file.name}': {e}")
             continue
-        duration = waveform.shape[-1] / sr
+        duration = waveform.shape[-1] / sr if sr > 0 else 0.0
+        is_passthrough = audio_file in passthrough_paths
+
+        # Determine relative path and subdirectory if nested
+        rel_path = (
+            audio_file.relative_to(input_path)
+            if input_path.is_dir() and audio_file.is_relative_to(input_path)
+            else Path(audio_file.name)
+        )
+        rel_subdir = rel_path.parent
+
+        if is_passthrough:
+            work_wav = waveform.mean(dim=0, keepdim=True) if (force_mono and waveform.shape[0] > 1) else waveform
+            t0_plan = time.time()
+            plan = prepare_hybrid_passthrough_plan(work_wav, sr, config=config)
+            plan_time = time.time() - t0_plan
+
+            if plan["mode"] in ("empty", "ogg_only"):
+                ogg_bytes = plan.get("ogg_data", b"")
+                t0_dec = time.time()
+                if work_wav.shape[-1] == 0:
+                    rec_ogg_wav = torch.zeros((work_wav.shape[0], 0), dtype=torch.float32)
+                else:
+                    rec_ogg_wav, _ = decode_ogg_with_filters(
+                        ogg_data=ogg_bytes,
+                        original_samples=work_wav.shape[-1],
+                        original_sr=sr,
+                        channels=work_wav.shape[0],
+                        zero_intervals=plan.get("zero_intervals"),
+                        active_segments=plan.get("active_segments"),
+                    )
+                pt_encode_time = plan_time
+                pt_rec_metrics = calculate_reconstruction_metrics(work_wav, rec_ogg_wav)
+
+                for comp in compressors:
+                    file_meta = {
+                        "filename": audio_file.name,
+                        "storage_type": STORAGE_OGG_PASSTHROUGH,
+                        "ogg_data": ogg_bytes,
+                        "original_sr": sr,
+                        "channels": work_wav.shape[0],
+                        "original_samples": work_wav.shape[-1],
+                    }
+                    if "zero_intervals" in plan:
+                        file_meta["zero_intervals"] = plan["zero_intervals"]
+                        file_meta["active_segments"] = plan["active_segments"]
+                        file_meta["fade_ms"] = plan.get("fade_ms", 0.0)
+                    codec_encoded_files[comp.name].append({
+                        **file_meta,
+                        "filename": rel_path.as_posix(),
+                    })
+
+                    codec_id = getattr(comp, "codec_id", comp.name.lower().split("_")[0])
+                    codec_p = codec_params_map.get(codec_id, config.get_codec_params(codec_id))
+                    nc_payload = create_nc_payload(
+                        files_data=[file_meta],
+                        codec_name=codec_id,
+                        codec_params=codec_p,
+                        bits_per_token=comp.bits_per_token(),
+                        sample_rate=comp.target_sample_rate(),
+                        compress=config.container.compress_nc,
+                        preset=config.container.lzma_preset,
+                    )
+
+                    metrics = calculate_compression_metrics(
+                        codes=[],
+                        bits_per_token=0,
+                        original_size_bytes=orig_size,
+                        duration_sec=duration,
+                        compressed_size_bytes=len(nc_payload),
+                    )
+
+                    compressed_file_str = "None"
+                    if save_nc:
+                        sub_comp_dir = compressed_dir / rel_subdir
+                        sub_comp_dir.mkdir(parents=True, exist_ok=True)
+                        comp_file_path = sub_comp_dir / f"{audio_file.stem}_{comp.name}.nc"
+                        with open(comp_file_path, "wb") as f_nc:
+                            f_nc.write(nc_payload)
+                        compressed_file_str = comp_file_path.name
+
+                    reconstruct_file_str = "None"
+                    if reconstruct:
+                        sub_rec_dir = reconstruct_dir / rel_subdir
+                        sub_rec_dir.mkdir(parents=True, exist_ok=True)
+                        rec_path = sub_rec_dir / f"{audio_file.stem}_{comp.name}.ogg"
+                        if len(ogg_bytes) > 0:
+                            rec_path.write_bytes(ogg_bytes)
+                        else:
+                            save_audio_file(rec_path, rec_ogg_wav, sr)
+                        reconstruct_file_str = rec_path.name
+
+                    mean_diff_str = f"{pt_rec_metrics['mean_abs_diff']:.6f}" if pt_rec_metrics["mean_abs_diff"] is not None else "N/A"
+                    snr_str = f"{pt_rec_metrics['snr_db']:>5.2f}dB" if pt_rec_metrics["snr_db"] is not None else "N/A"
+                    codec_label = f"{comp.name[:8]}(OGG)"
+                    print(
+                        f"{audio_file.name[:20]:<22} | "
+                        f"{codec_label:<14} | "
+                        f"{orig_size / 1024:<8.1f}KB | "
+                        f"{metrics['packed_bytes'] / 1024:<8.1f}KB | "
+                        f"{metrics['ratio_pct']:>6.2f}% | "
+                        f"{metrics['packed_kbps']:>6.1f}kbps | "
+                        f"{mean_diff_str:<9} | "
+                        f"{snr_str:<8}"
+                    )
+
+                    summary_records.append({
+                        "filename": audio_file.name,
+                        "storage_type": STORAGE_OGG_PASSTHROUGH,
+                        "duration_sec": round(duration, 2),
+                        "original_bytes": orig_size,
+                        "codec": comp.name,
+                        "tokens": metrics["tokens"],
+                        "theoretical_bytes": metrics["theoretical_bytes"],
+                        "theoretical_kbps": metrics["theoretical_kbps"],
+                        "nc_packed_bytes": metrics["packed_bytes"],
+                        "nc_packed_kbps": metrics["packed_kbps"],
+                        "compression_ratio_pct": metrics["ratio_pct"],
+                        "size_reduction_pct": metrics["savings_pct"],
+                        "mean_abs_diff": pt_rec_metrics["mean_abs_diff"],
+                        "snr_db": pt_rec_metrics["snr_db"],
+                        "encode_time_sec": round(pt_encode_time, 2),
+                        "compressed_nc_file": compressed_file_str,
+                        "reconstructed_wav": reconstruct_file_str,
+                    })
+                continue
+
+            # Hybrid or Neural-only (from passthrough tail)
+            for comp in compressors:
+                t0 = time.time()
+                pt_res = encode_hybrid_with_plan(plan, comp, sr, chunk_sec=config.general.chunk_sec)
+                encode_time = plan_time + (time.time() - t0)
+                st = pt_res["storage_type"]
+                codes = pt_res["codes"]
+
+                file_meta = {
+                    "filename": audio_file.name,
+                    "original_sr": sr,
+                    "original_samples": work_wav.shape[-1],
+                    **pt_res,
+                }
+                codec_encoded_files[comp.name].append({
+                    **file_meta,
+                    "filename": rel_path.as_posix(),
+                })
+
+                codec_id = getattr(comp, "codec_id", comp.name.lower().split("_")[0])
+                codec_p = codec_params_map.get(codec_id, config.get_codec_params(codec_id))
+                nc_payload = create_nc_payload(
+                    files_data=[file_meta],
+                    codec_name=codec_id,
+                    codec_params=codec_p,
+                    bits_per_token=comp.bits_per_token(),
+                    sample_rate=comp.target_sample_rate(),
+                    compress=config.container.compress_nc,
+                    preset=config.container.lzma_preset,
+                )
+
+                metrics = calculate_compression_metrics(
+                    codes=codes,
+                    bits_per_token=comp.bits_per_token(),
+                    original_size_bytes=orig_size,
+                    duration_sec=duration,
+                    compressed_size_bytes=len(nc_payload),
+                )
+
+                compressed_file_str = "None"
+                if save_nc:
+                    sub_comp_dir = compressed_dir / rel_subdir
+                    sub_comp_dir.mkdir(parents=True, exist_ok=True)
+                    comp_file_path = sub_comp_dir / f"{audio_file.stem}_{comp.name}.nc"
+                    with open(comp_file_path, "wb") as f_nc:
+                        f_nc.write(nc_payload)
+                    compressed_file_str = comp_file_path.name
+
+                if st == STORAGE_OGG_HYBRID:
+                    rec_wav, rec_sr = decode_ogg_hybrid(
+                        ogg_data=pt_res["ogg_data"],
+                        codes=codes,
+                        compressor=comp,
+                        original_samples=work_wav.shape[-1],
+                        original_sr=sr,
+                        channels=work_wav.shape[0],
+                        chunk_frames=config.general.chunk_frames,
+                        overlap_frames=config.general.overlap_frames,
+                        ogg_segments=pt_res.get("ogg_segments"),
+                        neural_segments=pt_res.get("neural_segments"),
+                        zero_intervals=pt_res.get("zero_intervals"),
+                        fade_ms=pt_res.get("fade_ms", 0.0),
+                    )
+                    rec_metrics = calculate_reconstruction_metrics(work_wav, rec_wav)
+                    codec_label = f"{comp.name[:8]}(HYB)"
+                else:
+                    rec_wav = decode_with_filters(
+                        compressor=comp,
+                        codes=codes,
+                        original_samples=work_wav.shape[-1],
+                        original_sr=sr,
+                        chunk_frames=config.general.chunk_frames,
+                        overlap_frames=config.general.overlap_frames,
+                        zero_intervals=pt_res.get("zero_intervals"),
+                        active_segments=pt_res.get("active_segments"),
+                        fade_ms=pt_res.get("fade_ms", 0.0),
+                    )
+                    rec_sr = comp.target_sample_rate()
+                    ref_wav = comp.prepare_audio(waveform, sr, mono=force_mono)
+                    rec_metrics = calculate_reconstruction_metrics(ref_wav, rec_wav)
+                    del ref_wav
+                    codec_label = comp.name
+
+                reconstruct_file_str = "None"
+                if reconstruct:
+                    sub_rec_dir = reconstruct_dir / rel_subdir
+                    sub_rec_dir.mkdir(parents=True, exist_ok=True)
+                    rec_path = sub_rec_dir / f"{audio_file.stem}_{comp.name}.ogg"
+                    save_audio_file(rec_path, rec_wav, rec_sr)
+                    reconstruct_file_str = rec_path.name
+                del rec_wav
+
+                mean_diff_str = f"{rec_metrics['mean_abs_diff']:.6f}" if rec_metrics["mean_abs_diff"] is not None else "N/A"
+                snr_str = f"{rec_metrics['snr_db']:>5.2f}dB" if rec_metrics["snr_db"] is not None else "N/A"
+                print(
+                    f"{audio_file.name[:20]:<22} | "
+                    f"{codec_label:<14} | "
+                    f"{orig_size / 1024:<8.1f}KB | "
+                    f"{metrics['packed_bytes'] / 1024:<8.1f}KB | "
+                    f"{metrics['ratio_pct']:>6.2f}% | "
+                    f"{metrics['packed_kbps']:>6.1f}kbps | "
+                    f"{mean_diff_str:<9} | "
+                    f"{snr_str:<8}"
+                )
+
+                summary_records.append({
+                    "filename": audio_file.name,
+                    "storage_type": st,
+                    "duration_sec": round(duration, 2),
+                    "original_bytes": orig_size,
+                    "codec": comp.name,
+                    "tokens": metrics["tokens"],
+                    "theoretical_bytes": metrics["theoretical_bytes"],
+                    "theoretical_kbps": metrics["theoretical_kbps"],
+                    "nc_packed_bytes": metrics["packed_bytes"],
+                    "nc_packed_kbps": metrics["packed_kbps"],
+                    "compression_ratio_pct": metrics["ratio_pct"],
+                    "size_reduction_pct": metrics["savings_pct"],
+                    "mean_abs_diff": rec_metrics["mean_abs_diff"],
+                    "snr_db": rec_metrics["snr_db"],
+                    "encode_time_sec": round(encode_time, 2),
+                    "compressed_nc_file": compressed_file_str,
+                    "reconstructed_wav": reconstruct_file_str,
+                })
+            continue
 
         for comp in compressors:
             t0 = time.time()
-            codes = comp.encode(waveform, sr, chunk_sec=config.general.chunk_sec, mono=force_mono)
+            encode_res = encode_with_filters(
+                compressor=comp,
+                waveform=waveform,
+                orig_sr=sr,
+                chunk_sec=config.general.chunk_sec,
+                mono=force_mono,
+                config=config,
+            )
             encode_time = time.time() - t0
+            codes = encode_res["codes"]
 
             # Prepare metadata for single file container
             file_meta = {
                 "filename": audio_file.name,
-                "codes": codes,
                 "original_sr": sr,
-                "channels": codes.shape[0],
                 "original_samples": waveform.shape[-1],
+                **encode_res,
             }
-            codec_encoded_files[comp.name].append(file_meta)
+            # Solid archive stores relative path (including subfolders) so decode restores directory structure
+            codec_encoded_files[comp.name].append({
+                **file_meta,
+                "filename": rel_path.as_posix(),
+            })
 
             codec_id = getattr(comp, "codec_id", comp.name.lower().split("_")[0])
             codec_p = codec_params_map.get(codec_id, config.get_codec_params(codec_id))
@@ -180,13 +461,6 @@ def run_benchmark(
                 compressed_size_bytes=len(nc_payload),
             )
 
-            # Determine relative subdirectory if nested
-            rel_subdir = (
-                audio_file.relative_to(input_path).parent
-                if input_path.is_dir() and audio_file.is_relative_to(input_path)
-                else Path(".")
-            )
-
             # Save decodable compressed .nc container
             compressed_file_str = "None"
             if save_nc:
@@ -197,38 +471,47 @@ def run_benchmark(
                     f_nc.write(nc_payload)
                 compressed_file_str = comp_file_path.name
 
-            # Decode / Reconstruct to audio for subjective listening test
+            # Decode / Reconstruct to audio for fidelity evaluation (and optional saving)
+            rec_wav = decode_with_filters(
+                compressor=comp,
+                codes=codes,
+                original_samples=waveform.shape[-1],
+                original_sr=sr,
+                chunk_frames=config.general.chunk_frames,
+                overlap_frames=config.general.overlap_frames,
+                zero_intervals=encode_res.get("zero_intervals"),
+                active_segments=encode_res.get("active_segments"),
+                fade_ms=encode_res.get("fade_ms", 0.0),
+            )  # [channels, samples]
+            ref_wav = comp.prepare_audio(waveform, sr, mono=force_mono)
+            rec_metrics = calculate_reconstruction_metrics(ref_wav, rec_wav)
+            del ref_wav
+
             reconstruct_file_str = "None"
             if reconstruct:
-                target_samples = (
-                    round(waveform.shape[-1] * comp.target_sample_rate() / sr)
-                    if waveform.shape[-1] > 0 and sr > 0 else None
-                )
-                rec_wav = comp.decode(
-                    codes,
-                    chunk_frames=config.general.chunk_frames,
-                    samples=target_samples,
-                    overlap_frames=config.general.overlap_frames,
-                )  # [channels, samples]
-                import soundfile as sf
                 sub_rec_dir = reconstruct_dir / rel_subdir
                 sub_rec_dir.mkdir(parents=True, exist_ok=True)
-                rec_path = sub_rec_dir / f"{audio_file.stem}_{comp.name}.wav"
-                rec_audio_data = rec_wav.squeeze(0).cpu().numpy() if rec_wav.shape[0] == 1 else rec_wav.t().cpu().numpy()
-                sf.write(str(rec_path), rec_audio_data, comp.target_sample_rate())
+                rec_path = sub_rec_dir / f"{audio_file.stem}_{comp.name}.ogg"
+                save_audio_file(rec_path, rec_wav, comp.target_sample_rate())
                 reconstruct_file_str = rec_path.name
+            del rec_wav
 
+            mean_diff_str = f"{rec_metrics['mean_abs_diff']:.6f}" if rec_metrics["mean_abs_diff"] is not None else "N/A"
+            snr_str = f"{rec_metrics['snr_db']:>5.2f}dB" if rec_metrics["snr_db"] is not None else "N/A"
             print(
                 f"{audio_file.name[:20]:<22} | "
                 f"{comp.name:<14} | "
                 f"{orig_size / 1024:<8.1f}KB | "
                 f"{metrics['packed_bytes'] / 1024:<8.1f}KB | "
                 f"{metrics['ratio_pct']:>6.2f}% | "
-                f"{metrics['packed_kbps']:>6.1f}kbps"
+                f"{metrics['packed_kbps']:>6.1f}kbps | "
+                f"{mean_diff_str:<9} | "
+                f"{snr_str:<8}"
             )
 
             summary_records.append({
                 "filename": audio_file.name,
+                "storage_type": STORAGE_NEURAL,
                 "duration_sec": round(duration, 2),
                 "original_bytes": orig_size,
                 "codec": comp.name,
@@ -239,12 +522,14 @@ def run_benchmark(
                 "nc_packed_kbps": metrics["packed_kbps"],
                 "compression_ratio_pct": metrics["ratio_pct"],
                 "size_reduction_pct": metrics["savings_pct"],
+                "mean_abs_diff": rec_metrics["mean_abs_diff"],
+                "snr_db": rec_metrics["snr_db"],
                 "encode_time_sec": round(encode_time, 2),
                 "compressed_nc_file": compressed_file_str,
                 "reconstructed_wav": reconstruct_file_str,
             })
 
-    print("=" * 90)
+    print("=" * 114)
 
     # Multi-file Folder Solid Archive Summary
     if len(audio_files) > 1 or text_files:
@@ -268,10 +553,13 @@ def run_benchmark(
         info_str = f"{len(audio_files)} audio file(s)"
         if text_files:
             info_str += f", {len(text_files)} text file(s)"
-        print("\n" + "=" * 90)
+        print("\n" + "=" * 114)
         print(f"Folder Solid Archive Summary: '{archive_label}' ({info_str}, Total Orig: {total_orig / 1024:.1f} KB)")
-        print(f"{'Codec':<14} | {'Orig Total':<12} | {'Solid .nc':<12} | {'Solid Ratio':<12} | {'Separate .nc Sum':<16}")
-        print("-" * 90)
+        print(
+            f"{'Codec':<14} | {'Orig Total':<12} | {'Solid .nc':<12} | {'Solid Ratio':<12} | "
+            f"{'Separate .nc Sum':<21} | {'Avg MeanDiff':<12} | {'Avg SNR':<8}"
+        )
+        print("-" * 114)
 
         for comp in compressors:
             codec_id = getattr(comp, "codec_id", comp.name.lower().split("_")[0])
@@ -294,12 +582,27 @@ def run_benchmark(
             )
             separate_ratio = (separate_sum / total_orig * 100) if total_orig > 0 else 0
 
+            diff_vals = [
+                r["mean_abs_diff"]
+                for r in summary_records
+                if r["codec"] == comp.name and r["mean_abs_diff"] is not None
+            ]
+            snr_vals = [
+                r["snr_db"]
+                for r in summary_records
+                if r["codec"] == comp.name and r["snr_db"] is not None
+            ]
+            avg_diff_str = f"{sum(diff_vals) / len(diff_vals):.6f}" if diff_vals else "N/A"
+            avg_snr_str = f"{sum(snr_vals) / len(snr_vals):.2f}dB" if snr_vals else "N/A"
+
             print(
                 f"{comp.name:<14} | "
                 f"{total_orig / 1024:<10.1f}KB | "
                 f"{solid_size / 1024:<10.1f}KB | "
                 f"{solid_ratio:>10.2f}% | "
-                f"{separate_sum / 1024:<10.1f}KB ({separate_ratio:.2f}%)"
+                f"{separate_sum / 1024:<10.1f}KB ({separate_ratio:>5.2f}%) | "
+                f"{avg_diff_str:<12} | "
+                f"{avg_snr_str:<8}"
             )
 
             if save_nc:
@@ -307,7 +610,7 @@ def run_benchmark(
                 with open(solid_archive_path, "wb") as f_nc:
                     f_nc.write(solid_nc_payload)
 
-        print("=" * 90)
+        print("=" * 114)
 
     # Save CSV
     if summary_records:
@@ -321,7 +624,7 @@ def run_benchmark(
         if save_nc:
             print(f"Compressed .nc files saved to: {compressed_dir.resolve()}/")
         if reconstruct:
-            print(f"Reconstructed WAVs saved to: {reconstruct_dir.resolve()}/")
+            print(f"Reconstructed OGGs saved to: {reconstruct_dir.resolve()}/")
 
 
 if __name__ == "__main__":

@@ -3,7 +3,6 @@ Base interface and common chunked streaming logic for neural audio codecs.
 """
 
 import abc
-from typing import Optional
 import torch
 import torchaudio
 
@@ -68,6 +67,8 @@ class BaseCodecCompressor(abc.ABC):
         """Utility to resample and channel-convert input audio."""
         if mono and waveform.shape[0] > 1:
             waveform = waveform.mean(dim=0, keepdim=True)
+        if waveform.shape[-1] == 0:
+            return waveform
         target_sr = self.target_sample_rate()
         if orig_sr != target_sr:
             resampler = torchaudio.transforms.Resample(orig_sr, target_sr)
@@ -96,6 +97,9 @@ class BaseCodecCompressor(abc.ABC):
         wav = self.prepare_audio(waveform, sample_rate, mono=mono)
         num_channels = wav.shape[0]
         total_samples = wav.shape[-1]
+
+        if total_samples == 0:
+            return torch.empty((num_channels, 0, 0), dtype=torch.int16)
 
         if chunk_sec is None or chunk_sec <= 0:
             # Whole audio encoding in a single pass
@@ -126,7 +130,7 @@ class BaseCodecCompressor(abc.ABC):
         self,
         codes: torch.Tensor,
         chunk_frames: int,
-        samples: Optional[int] = None,
+        samples: int | None = None,
         overlap_frames: int = 32,
     ) -> torch.Tensor:
         """
@@ -148,6 +152,10 @@ class BaseCodecCompressor(abc.ABC):
 
         num_channels = codes.shape[0]
         total_frames = codes.shape[-1]
+
+        if total_frames == 0 or codes.numel() == 0:
+            return torch.zeros((num_channels, 0), dtype=torch.float32)
+
         decoded_channels = []
 
         if chunk_frames is None or chunk_frames <= 0 or total_frames <= chunk_frames:
